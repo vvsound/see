@@ -1221,6 +1221,18 @@ struct App {
         }
         cfgStamp = settingsStamp();
     }
+    // 设置文件变了(在 Xdir 里改了选项)就重新合并读入:删除方式等选项马上生效,不用关掉重开看图
+    void refreshSettings() {
+        unsigned long long now = settingsStamp();
+        if (now == cfgStamp) return;
+        Ini tpl;
+        tpl.loadText(readFileText(root + L"\\app\\config\\settings.ini"));
+        Ini user;
+        user.loadText(readFileText(root + L"\\data\\config\\settings.ini"));
+        for (auto& p : user.kv) tpl.kv[p.first] = p.second;
+        cfg = tpl;
+        cfgStamp = now;
+    }
     unsigned long long settingsStamp() const {   // 用户设置文件的修改时间(0 = 没有这个文件)
         WIN32_FILE_ATTRIBUTE_DATA fad;
         if (!GetFileAttributesExW((root + L"\\data\\config\\settings.ini").c_str(), GetFileExInfoStandard, &fad)) return 0;
@@ -1837,6 +1849,26 @@ struct App {
     // ---------------- 命令
     void closeWindow() { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
 
+    // 回车:关闭看图,并把 Xdir 调到前台(Xdir 没在运行就启动它;找不到 Xdir.pyw 就只关闭)
+    void closeToXdir() {
+        refreshSettings();
+        if (cfg.getBool("Viewer/EnterToXdir", true)) {
+            if (xdirRunning()) {
+                HWND x = FindWindowW(nullptr, L"Xdir");
+                if (x) {
+                    if (IsIconic(x)) ShowWindow(x, SW_RESTORE);
+                    AllowSetForegroundWindow(ASFW_ANY);
+                    SetForegroundWindow(x);
+                }
+            } else {
+                std::wstring pyw = root + L"\\Xdir.pyw";
+                if (GetFileAttributesW(pyw.c_str()) != INVALID_FILE_ATTRIBUTES)
+                    ShellExecuteW(nullptr, L"open", pyw.c_str(), nullptr, root.c_str(), SW_SHOWNORMAL);
+            }
+        }
+        closeWindow();
+    }
+
     void setTopmost(bool on) {
         topmost = on;
         SetWindowPos(hwnd, on ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
@@ -1949,6 +1981,7 @@ struct App {
     void deleteCurrent() {
         if (idx < 0 || idx >= (int)files.size()) return;
         std::wstring p = files[idx];
+        refreshSettings();
         if (cfg.get("Archive/DeleteMode", "Confirm") == "Confirm") {
             std::wstring msg = L"把这个文件移到回收站?\n\n" + p;
             if (MessageBoxW(hwnd, msg.c_str(), L"Xview", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
@@ -2682,7 +2715,13 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             const std::string* c = a->keys.byVk((int)wp, modsNow());
-            if (c) { a->handledKey = true; std::string cmd = *c; a->run(cmd); return 0; }
+            if (c) {
+                a->handledKey = true;
+                std::string cmd = *c;
+                if (cmd == "BackToBrowser" && wp == VK_RETURN && modsNow() == 0) a->closeToXdir();   // 回车 = 进 Xdir;Esc 和双击仍是普通关闭
+                else a->run(cmd);
+                return 0;
+            }
             a->handledKey = false;
             break;
         }
