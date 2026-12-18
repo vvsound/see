@@ -1849,23 +1849,83 @@ struct App {
     // ---------------- 命令
     void closeWindow() { PostMessageW(hwnd, WM_CLOSE, 0, 0); }
 
-    // 回车:关闭看图,并把 Xdir 调到前台(Xdir 没在运行就启动它;找不到 Xdir.pyw 就只关闭)
+    // 回车:关闭看图,并让 Xdir 显示出来、进入这张图所在的文件夹、选中这张图。
+    //  - Xdir 在运行:把完整路径通过 Xdir 的命名管道交给它(["--select", 路径]),由 Xdir 自己导航/选中/弹到前台。
+    //    (不能靠 FindWindow 找标题"Xdir":Xdir 窗口标题是"文件夹名 — Xdir";也不能靠它轮询:直接运行 exe 看图时 Xdir 没在等通知)
+    //  - Xdir 没运行:带 --select 路径启动 Xdir.pyw;找不到 Xdir.pyw 就只关闭。
+    static std::string jsonEsc(const std::string& s) {
+        std::string o;
+        for (unsigned char ch : s) {
+            if (ch == '\\' || ch == '"') { o += '\\'; o += (char)ch; }
+            else if (ch < 0x20) { char b[8]; snprintf(b, sizeof b, "\\u%04x", ch); o += b; }
+            else o += (char)ch;
+        }
+        return o;
+    }
+    static bool sendSelectToXdir(const std::wstring& path) {
+        // 同步 WriteFile 会一直等到 Xdir 那头把数据读走;Xdir 的界面线程一忙/一卡,这里就永远不返回,回车看起来就"彻底无效"。
+        // 所以用重叠写入 + 最多等 1.5 秒,超时就取消并返回 false(调用方改走"启动 Xdir.pyw --select"),绝不能卡住看图窗口。
+        const wchar_t* name = L"\\\\.\\pipe\\Xdir-80101";
+        HANDLE h = INVALID_HANDLE_VALUE;
+        for (int i = 0; i < 5; ++i) {
+            h = CreateFileW(name, GENERIC_WRITE, 0, nullptr, OPEN_EXISTING, FILE_FLAG_OVERLAPPED, nullptr);
+            if (h != INVALID_HANDLE_VALUE) break;
+            if (GetLastError() != ERROR_PIPE_BUSY) return false;
+            WaitNamedPipeW(name, 100);
+        }
+        if (h == INVALID_HANDLE_VALUE) return false;
+        std::string j = "[\"--select\",\"" + jsonEsc(U(path)) + "\"]";
+        OVERLAPPED ov;
+        ZeroMemory(&ov, sizeof ov);
+        ov.hEvent = CreateEventW(nullptr, TRUE, FALSE, nullptr);
+        DWORD n = 0;
+        BOOL ok = WriteFile(h, j.data(), (DWORD)j.size(), &n, &ov);
+        if (!ok && GetLastError() == ERROR_IO_PENDING) {
+            if (WaitForSingleObject(ov.hEvent, 1500) == WAIT_OBJECT_0) ok = GetOverlappedResult(h, &ov, &n, FALSE);
+            else { CancelIoEx(h, &ov); GetOverlappedResult(h, &ov, &n, TRUE); ok = FALSE; }
+        }
+        if (ov.hEvent) CloseHandle(ov.hEvent);
+        CloseHandle(h);
+        return ok && n == (DWORD)j.size();
+    }
+    void enterLog(const std::string& t) {            // 回车交接过程写到 data\\config\\enter_last.txt(覆盖写):回车再出问题,看这个文件就知道卡在哪一步
+        CreateDirectoryW((root + L"\\data").c_str(), nullptr);
+        CreateDirectoryW((root + L"\\data\\config").c_str(), nullptr);
+        writeFileText(root + L"\\data\\config\\enter_last.txt", t);
+    }
     void closeToXdir() {
+        ShowWindow(hwnd, SW_HIDE);                   // 先把看图窗口藏起来:回车立刻有反应,后面交给 Xdir 慢一点也不会像"没按到"
+        std::string lg = "start\n";
+        enterLog(lg);
         refreshSettings();
         if (cfg.getBool("Viewer/EnterToXdir", true)) {
-            if (xdirRunning()) {
-                HWND x = FindWindowW(nullptr, L"Xdir");
-                if (x) {
-                    if (IsIconic(x)) ShowWindow(x, SW_RESTORE);
-                    AllowSetForegroundWindow(ASFW_ANY);
-                    SetForegroundWindow(x);
-                }
-            } else {
+            std::wstring cur = (idx >= 0 && idx < (int)files.size()) ? files[idx] : std::wstring();
+            lg += "image=" + U(cur) + "\n";
+            AllowSetForegroundWindow(ASFW_ANY);          // 让 Xdir 进程有权把自己的窗口弄到前台
+            bool sent = false;
+            bool running = !cur.empty() && xdirRunning();
+            lg += std::string("xdirRunning=") + (running ? "1" : "0") + "\n";
+            enterLog(lg);
+            if (running) sent = sendSelectToXdir(cur);
+            lg += std::string("pipeSent=") + (sent ? "1" : "0") + "\n";
+            enterLog(lg);
+            if (!sent) {
                 std::wstring pyw = root + L"\\Xdir.pyw";
-                if (GetFileAttributesW(pyw.c_str()) != INVALID_FILE_ATTRIBUTES)
-                    ShellExecuteW(nullptr, L"open", pyw.c_str(), nullptr, root.c_str(), SW_SHOWNORMAL);
+                bool have = GetFileAttributesW(pyw.c_str()) != INVALID_FILE_ATTRIBUTES;
+                lg += "Xdir.pyw=" + U(pyw) + (have ? " found\n" : " MISSING\n");
+                if (have) {
+                    std::wstring sel = cur.empty() ? std::wstring() : (L" --select \"" + cur + L"\"");
+                    HINSTANCE r = ShellExecuteW(nullptr, L"open", pyw.c_str(), sel.empty() ? nullptr : sel.c_str(), root.c_str(), SW_SHOWNORMAL);
+                    lg += "ShellExecute(pyw)=" + std::to_string((long long)(INT_PTR)r) + "\n";
+                    if ((INT_PTR)r <= 32) {              // .pyw 没有关联程序:直接用 pythonw 启动
+                        r = ShellExecuteW(nullptr, L"open", L"pythonw.exe", (L"\"" + pyw + L"\"" + sel).c_str(), root.c_str(), SW_SHOWNORMAL);
+                        lg += "ShellExecute(pythonw)=" + std::to_string((long long)(INT_PTR)r) + "\n";
+                    }
+                }
             }
         }
+        lg += "close\n";
+        enterLog(lg);
         closeWindow();
     }
 
@@ -2715,6 +2775,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         case WM_KEYDOWN:
         case WM_SYSKEYDOWN: {
             const std::string* c = a->keys.byVk((int)wp, modsNow());
+            if (wp == VK_RETURN && modsNow() == 0 && (!c || *c == "BackToBrowser" || *c == "CloseImage")) {
+                a->handledKey = true;               // 回车 = 进 Xdir:不依赖 settings.ini 里的键位写法(用户设置里没写 Return 也照样生效)
+                a->closeToXdir();
+                return 0;
+            }
             if (c) {
                 a->handledKey = true;
                 std::string cmd = *c;
