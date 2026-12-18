@@ -1864,7 +1864,7 @@ struct App {
     }
     static bool sendSelectToXdir(const std::wstring& path) {
         // 同步 WriteFile 会一直等到 Xdir 那头把数据读走;Xdir 的界面线程一忙/一卡,这里就永远不返回,回车看起来就"彻底无效"。
-        // 所以用重叠写入 + 最多等 1.5 秒,超时就取消并返回 false(调用方改走"启动 Xdir.pyw --select"),绝不能卡住看图窗口。
+        // 所以用重叠写入 + 最多等 6 秒(Xdir 界面线程忙于缩略图/网络盘时要等它空出来;此时看图窗口已经藏起,再起一个 Python 只会更慢),超时才取消并返回 false(调用方改走"启动 Xdir.pyw --select"),绝不能卡住看图窗口。
         const wchar_t* name = L"\\\\.\\pipe\\Xdir-80101";
         HANDLE h = INVALID_HANDLE_VALUE;
         for (int i = 0; i < 5; ++i) {
@@ -1881,7 +1881,7 @@ struct App {
         DWORD n = 0;
         BOOL ok = WriteFile(h, j.data(), (DWORD)j.size(), &n, &ov);
         if (!ok && GetLastError() == ERROR_IO_PENDING) {
-            if (WaitForSingleObject(ov.hEvent, 1500) == WAIT_OBJECT_0) ok = GetOverlappedResult(h, &ov, &n, FALSE);
+            if (WaitForSingleObject(ov.hEvent, 6000) == WAIT_OBJECT_0) ok = GetOverlappedResult(h, &ov, &n, FALSE);
             else { CancelIoEx(h, &ov); GetOverlappedResult(h, &ov, &n, TRUE); ok = FALSE; }
         }
         if (ov.hEvent) CloseHandle(ov.hEvent);
@@ -1894,37 +1894,40 @@ struct App {
         writeFileText(root + L"\\data\\config\\enter_last.txt", t);
     }
     void closeToXdir() {
-        ShowWindow(hwnd, SW_HIDE);                   // 先把看图窗口藏起来:回车立刻有反应,后面交给 Xdir 慢一点也不会像"没按到"
-        std::string lg = "start\n";
+        ShowWindow(hwnd, SW_HIDE);                   // 先把看图窗口藏起来:回车立刻有反应;后面等 Xdir 多久,用户都只看到"看图没了、目录页还没来"
+        const ULONGLONG t0 = GetTickCount64();
+        std::string lg;
+        auto T = [&](const std::string& s) { lg += s + "  +" + std::to_string((long long)(GetTickCount64() - t0)) + "ms\n"; };
+        T("start");
         enterLog(lg);
         refreshSettings();
+        T("settings");
         if (cfg.getBool("Viewer/EnterToXdir", true)) {
             std::wstring cur = (idx >= 0 && idx < (int)files.size()) ? files[idx] : std::wstring();
             lg += "image=" + U(cur) + "\n";
             AllowSetForegroundWindow(ASFW_ANY);          // 让 Xdir 进程有权把自己的窗口弄到前台
             bool sent = false;
             bool running = !cur.empty() && xdirRunning();
-            lg += std::string("xdirRunning=") + (running ? "1" : "0") + "\n";
-            enterLog(lg);
+            T(std::string("xdirRunning=") + (running ? "1" : "0"));
+            enterLog(lg);                                // 下面的管道写入如果卡住,日志停在这一行
             if (running) sent = sendSelectToXdir(cur);
-            lg += std::string("pipeSent=") + (sent ? "1" : "0") + "\n";
-            enterLog(lg);
+            T(std::string("pipeSent=") + (sent ? "1" : "0"));
             if (!sent) {
                 std::wstring pyw = root + L"\\Xdir.pyw";
                 bool have = GetFileAttributesW(pyw.c_str()) != INVALID_FILE_ATTRIBUTES;
-                lg += "Xdir.pyw=" + U(pyw) + (have ? " found\n" : " MISSING\n");
+                T("Xdir.pyw=" + U(pyw) + (have ? " found" : " MISSING"));
                 if (have) {
                     std::wstring sel = cur.empty() ? std::wstring() : (L" --select \"" + cur + L"\"");
                     HINSTANCE r = ShellExecuteW(nullptr, L"open", pyw.c_str(), sel.empty() ? nullptr : sel.c_str(), root.c_str(), SW_SHOWNORMAL);
-                    lg += "ShellExecute(pyw)=" + std::to_string((long long)(INT_PTR)r) + "\n";
+                    T("ShellExecute(pyw)=" + std::to_string((long long)(INT_PTR)r));
                     if ((INT_PTR)r <= 32) {              // .pyw 没有关联程序:直接用 pythonw 启动
                         r = ShellExecuteW(nullptr, L"open", L"pythonw.exe", (L"\"" + pyw + L"\"" + sel).c_str(), root.c_str(), SW_SHOWNORMAL);
-                        lg += "ShellExecute(pythonw)=" + std::to_string((long long)(INT_PTR)r) + "\n";
+                        T("ShellExecute(pythonw)=" + std::to_string((long long)(INT_PTR)r));
                     }
                 }
             }
         }
-        lg += "close\n";
+        T("close");
         enterLog(lg);
         closeWindow();
     }
